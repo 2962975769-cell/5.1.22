@@ -1,27 +1,38 @@
-from rest_framework import viewsets, permissions, status
+from rest_framework import viewsets, permissions
 from rest_framework.decorators import action
-from rest_framework.response import Response
 from django.db.models import Q
 from django.utils import timezone
 from datetime import timedelta
-import random
+from core.views import BaseViewSet
+from core.errors import (
+    ErrorCode, BusinessException, NotFoundException,
+    ValidationException, PermissionException
+)
+from core.transactions import atomic_transaction
 from .models import ServiceType, ServiceOrder, ServiceMatch, ProviderAvailability
 from .serializers import (
     ServiceTypeSerializer, ServiceOrderSerializer, ServiceMatchSerializer,
     ProviderAvailabilitySerializer, NearbyProviderSerializer, PriceEstimateSerializer
 )
+from .services import OrderService, ServiceTypeService
 
 
-class ServiceTypeViewSet(viewsets.ModelViewSet):
+class ServiceTypeViewSet(BaseViewSet):
     queryset = ServiceType.objects.all()
     serializer_class = ServiceTypeSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
         return ServiceType.objects.filter(is_active=True)
+    
+    @action(detail=False, methods=['get'])
+    def active(self, request):
+        types = ServiceTypeService.get_active_types()
+        serializer = self.get_serializer(types, many=True)
+        return self.success_response(data=serializer.data, message='获取成功')
 
 
-class ServiceOrderViewSet(viewsets.ModelViewSet):
+class ServiceOrderViewSet(BaseViewSet):
     queryset = ServiceOrder.objects.all()
     serializer_class = ServiceOrderSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -30,7 +41,7 @@ class ServiceOrderViewSet(viewsets.ModelViewSet):
         user = self.request.user
         if user.user_type == 'admin':
             return ServiceOrder.objects.all()
-        return ServiceOrder.objects.filter(Q(customer=user) | Q(provider=user))
+        return ServiceOrder.objects.filter(Q(user=user) | Q(provider=user))
 
     @action(detail=False, methods=['get'])
     def my_orders(self, request):
@@ -41,7 +52,7 @@ class ServiceOrderViewSet(viewsets.ModelViewSet):
         queryset = self.get_queryset()
         
         if role == 'customer':
-            queryset = queryset.filter(customer=user)
+            queryset = queryset.filter(user=user)
         elif role == 'provider':
             queryset = queryset.filter(provider=user)
         
@@ -49,7 +60,7 @@ class ServiceOrderViewSet(viewsets.ModelViewSet):
             queryset = queryset.filter(status=status_filter)
         
         serializer = self.get_serializer(queryset, many=True)
-        return Response(serializer.data)
+        return self.success_response(data=serializer.data, message='获取成功')
 
     @action(detail=False, methods=['get'])
     def active_orders(self, request):
@@ -57,21 +68,27 @@ class ServiceOrderViewSet(viewsets.ModelViewSet):
         active_statuses = ['pending', 'accepted', 'arrived', 'in_progress']
         queryset = self.get_queryset().filter(status__in=active_statuses)
         serializer = self.get_serializer(queryset, many=True)
-        return Response(serializer.data)
+        return self.success_response(data=serializer.data, message='获取成功')
 
     @action(detail=False, methods=['post'])
     def estimate_price(self, request):
         service_type_code = request.data.get('service_type')
-        distance = float(request.data.get('distance', 0))
-        duration = int(request.data.get('duration', 0))
+        distance = request.data.get('distance', 0)
+        duration = request.data.get('duration', 0)
         
         if not service_type_code:
-            return Response({'error': '请提供服务类型'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationException(message='请提供服务类型')
         
         try:
-            service_type = ServiceType.objects.get(code=service_type_code)
+            distance = float(distance)
+            duration = int(duration)
+        except (TypeError, ValueError):
+            raise ValidationException(message='无效的参数格式')
+        
+        try:
+            service_type = ServiceType.objects.get(code=service_type_code, is_active=True)
         except ServiceType.DoesNotExist:
-            return Response({'error': '服务类型不存在'}, status=status.HTTP_404_NOT_FOUND)
+            raise NotFoundException(ErrorCode.RESOURCE_NOT_FOUND, '服务类型不存在')
         
         base_price = float(service_type.base_price)
         distance_price = distance * float(service_type.price_per_km)
@@ -97,111 +114,119 @@ class ServiceOrderViewSet(viewsets.ModelViewSet):
         }
         
         serializer = PriceEstimateSerializer(estimate)
-        return Response(serializer.data)
+        return self.success_response(data=serializer.data, message='获取成功')
+
+    @action(detail=False, methods=['post'])
+    def create_with_match(self, request):
+        service_type_code = request.data.get('service_type')
+        if not service_type_code:
+            raise ValidationException(message='请提供服务类型')
+        
+        order_data = {
+            'start_location': request.data.get('start_location'),
+            'end_location': request.data.get('end_location'),
+            'start_latitude': request.data.get('start_latitude'),
+            'start_longitude': request.data.get('start_longitude'),
+            'end_latitude': request.data.get('end_latitude'),
+            'end_longitude': request.data.get('end_longitude'),
+            'estimated_distance': request.data.get('estimated_distance'),
+            'estimated_duration': request.data.get('estimated_duration'),
+            'estimated_price': request.data.get('estimated_price'),
+        }
+        
+        order = OrderService.create_order(
+            user=request.user,
+            service_type_code=service_type_code,
+            data=order_data
+        )
+        
+        try:
+            order = OrderService.match_provider(order.id)
+        except BusinessException as e:
+            return self.success_response(
+                data=ServiceOrderSerializer(order).data,
+                message='订单创建成功，正在等待提供者接单'
+            )
+        
+        return self.created_response(
+            data=ServiceOrderSerializer(order).data,
+            message='订单创建成功，已匹配提供者'
+        )
 
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
-        order = self.get_object()
+        reason = request.data.get('reason', '用户取消')
         
-        if order.status not in ['pending', 'accepted']:
-            return Response({'error': '该订单不可取消'}, status=status.HTTP_400_BAD_REQUEST)
+        OrderService.cancel_order(
+            order_id=pk,
+            user=request.user,
+            reason=reason
+        )
         
-        if order.customer != request.user and request.user.user_type != 'admin':
-            return Response({'error': '无权限取消该订单'}, status=status.HTTP_403_FORBIDDEN)
-        
-        order.status = 'cancelled'
-        order.cancel_reason = request.data.get('reason', '用户取消')
-        order.save()
-        
-        return Response({'message': '订单已取消', 'order_id': order.id})
+        return self.success_response(message='订单已取消')
 
     @action(detail=True, methods=['post'])
     def accept(self, request, pk=None):
-        order = self.get_object()
+        OrderService.accept_order(
+            order_id=pk,
+            provider=request.user
+        )
         
-        if order.status != 'pending':
-            return Response({'error': '该订单不可接单'}, status=status.HTTP_400_BAD_REQUEST)
-        
-        if request.user.user_type not in ['driver', 'service']:
-            return Response({'error': '只有服务提供者可以接单'}, status=status.HTTP_403_FORBIDDEN)
-        
-        if order.service_type.min_credit_score > request.user.credit_score:
-            return Response({
-                'error': f'信用分不足，需要至少{order.service_type.min_credit_score}分'
-            }, status=status.HTTP_403_FORBIDDEN)
-        
-        order.provider = request.user
-        order.status = 'accepted'
-        order.save()
-        
-        return Response({'message': '接单成功', 'order_id': order.id})
+        return self.success_response(message='接单成功')
 
     @action(detail=True, methods=['post'])
     def start(self, request, pk=None):
-        order = self.get_object()
+        OrderService.start_service(
+            order_id=pk,
+            provider=request.user
+        )
         
-        if order.status != 'arrived':
-            return Response({'error': '请先到达出发地'}, status=status.HTTP_400_BAD_REQUEST)
-        
-        if order.provider != request.user:
-            return Response({'error': '无权限操作该订单'}, status=status.HTTP_403_FORBIDDEN)
-        
-        order.status = 'in_progress'
-        order.actual_start_time = timezone.now()
-        order.save()
-        
-        return Response({'message': '服务开始', 'start_time': order.actual_start_time})
+        return self.success_response(message='服务已开始')
 
     @action(detail=True, methods=['post'])
     def complete(self, request, pk=None):
-        order = self.get_object()
+        rating = request.data.get('rating')
+        feedback = request.data.get('feedback', '')
         
-        if order.status != 'in_progress':
-            return Response({'error': '该订单不可完成'}, status=status.HTTP_400_BAD_REQUEST)
+        if rating is not None:
+            try:
+                rating = float(rating)
+            except (TypeError, ValueError):
+                raise ValidationException(message='评分格式无效')
         
-        if order.provider != request.user:
-            return Response({'error': '无权限操作该订单'}, status=status.HTTP_403_FORBIDDEN)
+        OrderService.complete_order(
+            order_id=pk,
+            provider=request.user,
+            rating=rating,
+            feedback=feedback
+        )
         
-        order.status = 'completed'
-        order.actual_end_time = timezone.now()
-        if order.actual_start_time:
-            order.actual_duration = int(
-                (order.actual_end_time - order.actual_start_time).total_seconds() / 60
-            )
-        order.actual_price = order.estimated_price
-        order.save()
-        
-        return Response({'message': '服务完成', 'end_time': order.actual_end_time})
+        return self.success_response(message='服务已完成')
 
     @action(detail=True, methods=['post'])
     def rate(self, request, pk=None):
-        order = self.get_object()
-        
-        if order.status != 'completed':
-            return Response({'error': '只能对已完成的订单评价'}, status=status.HTTP_400_BAD_REQUEST)
-        
-        rating = float(request.data.get('rating'))
+        rating = request.data.get('rating')
         feedback = request.data.get('feedback', '')
-        is_customer = request.user == order.customer
         
-        if not (0 <= rating <= 5):
-            return Response({'error': '评分必须在0-5之间'}, status=status.HTTP_400_BAD_REQUEST)
+        if rating is None:
+            raise ValidationException(message='请提供评分')
         
-        if is_customer:
-            order.customer_rating = rating
-            order.customer_feedback = feedback
-            if order.provider:
-                order.provider.update_credit_score(rating)
-        else:
-            order.provider_rating = rating
-            order.provider_feedback = feedback
+        try:
+            rating = float(rating)
+        except (TypeError, ValueError):
+            raise ValidationException(message='评分格式无效')
         
-        order.save()
+        OrderService.rate_order(
+            order_id=pk,
+            user=request.user,
+            rating=rating,
+            feedback=feedback
+        )
         
-        return Response({'message': '评价成功', 'rating': rating})
+        return self.success_response(data={'rating': rating}, message='评价成功')
 
 
-class ServiceMatchViewSet(viewsets.ModelViewSet):
+class ServiceMatchViewSet(BaseViewSet):
     queryset = ServiceMatch.objects.all()
     serializer_class = ServiceMatchSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -219,49 +244,50 @@ class ServiceMatchViewSet(viewsets.ModelViewSet):
             expires_at__gte=timezone.now()
         )
         serializer = self.get_serializer(pending, many=True)
-        return Response(serializer.data)
+        return self.success_response(data=serializer.data, message='获取成功')
 
     @action(detail=True, methods=['post'])
     def accept_match(self, request, pk=None):
         match = self.get_object()
         
-        if match.status != 'matched':
-            return Response({'error': '该匹配已过期或已处理'}, status=status.HTTP_400_BAD_REQUEST)
-        
         if match.provider != request.user:
-            return Response({'error': '无权限操作该匹配'}, status=status.HTTP_403_FORBIDDEN)
+            raise PermissionException(ErrorCode.RESOURCE_ACCESS_DENIED)
+        
+        if match.status != 'matched':
+            raise BusinessException(ErrorCode.ORDER_STATUS_INVALID, '该匹配已过期或已处理')
         
         if match.expires_at < timezone.now():
             match.status = 'expired'
-            match.save()
-            return Response({'error': '匹配已过期'}, status=status.HTTP_400_BAD_REQUEST)
+            match.save(update_fields=['status'])
+            raise BusinessException(ErrorCode.ORDER_STATUS_INVALID, '匹配已过期')
         
         match.status = 'accepted'
-        match.save()
+        match.save(update_fields=['status'])
         
-        match.order.provider = request.user
-        match.order.status = 'accepted'
-        match.order.save()
+        if match.order:
+            match.order.provider = request.user
+            match.order.status = 'accepted'
+            match.order.save(update_fields=['provider', 'status'])
         
-        return Response({'message': '接受匹配成功', 'match_id': match.id})
+        return self.success_response(message='接受匹配成功')
 
     @action(detail=True, methods=['post'])
     def reject_match(self, request, pk=None):
         match = self.get_object()
         
-        if match.status != 'matched':
-            return Response({'error': '该匹配已过期或已处理'}, status=status.HTTP_400_BAD_REQUEST)
-        
         if match.provider != request.user:
-            return Response({'error': '无权限操作该匹配'}, status=status.HTTP_403_FORBIDDEN)
+            raise PermissionException(ErrorCode.RESOURCE_ACCESS_DENIED)
+        
+        if match.status != 'matched':
+            raise BusinessException(ErrorCode.ORDER_STATUS_INVALID, '该匹配已过期或已处理')
         
         match.status = 'rejected'
-        match.save()
+        match.save(update_fields=['status'])
         
-        return Response({'message': '拒绝匹配成功'})
+        return self.success_response(message='拒绝匹配成功')
 
 
-class ProviderAvailabilityViewSet(viewsets.ModelViewSet):
+class ProviderAvailabilityViewSet(BaseViewSet):
     queryset = ProviderAvailability.objects.all()
     serializer_class = ProviderAvailabilitySerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -277,103 +303,133 @@ class ProviderAvailabilityViewSet(viewsets.ModelViewSet):
         latitude = request.query_params.get('latitude')
         longitude = request.query_params.get('longitude')
         service_type = request.query_params.get('service_type')
-        radius = float(request.query_params.get('radius', 5))
+        radius = request.query_params.get('radius', 5)
         
         if not latitude or not longitude:
-            return Response({'error': '请提供经纬度'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationException(message='请提供经纬度')
         
-        latitude = float(latitude)
-        longitude = float(longitude)
+        try:
+            latitude = float(latitude)
+            longitude = float(longitude)
+            radius = float(radius)
+        except (TypeError, ValueError):
+            raise ValidationException(message='无效的参数格式')
         
-        queryset = ProviderAvailability.objects.filter(
-            current_status='available'
-        ).select_related('provider')
+        from users.services import UserService
         
+        min_score = 70.0
         if service_type:
-            queryset = queryset.filter(service_types__code=service_type)
+            try:
+                st = ServiceType.objects.get(code=service_type)
+                min_score = st.min_credit_score
+            except ServiceType.DoesNotExist:
+                pass
         
-        providers = []
-        for pa in queryset:
-            if pa.current_latitude and pa.current_longitude:
-                from geopy.distance import geodesic
-                distance = geodesic(
-                    (latitude, longitude),
-                    (pa.current_latitude, pa.current_longitude)
-                ).km
-                
-                if distance <= radius:
-                    estimated_arrival = int(distance * 3)
-                    
-                    providers.append({
-                        'provider_id': pa.provider.id,
-                        'provider_name': pa.provider.real_name or pa.provider.username,
-                        'avatar': pa.provider.avatar.url if pa.provider.avatar else None,
-                        'service_types': [st.name for st in pa.service_types.all()],
-                        'distance': round(distance, 2),
-                        'estimated_arrival': estimated_arrival,
-                        'average_rating': pa.average_rating,
-                        'completed_orders': pa.completed_orders,
-                        'credit_score': pa.provider.credit_score,
-                        'current_status': pa.current_status
-                    })
+        nearby = UserService.get_drivers_nearby(
+            latitude=latitude,
+            longitude=longitude,
+            radius_km=radius,
+            min_credit_score=min_score
+        )
         
-        providers.sort(key=lambda x: (x['distance'], -x['credit_score']))
-        serializer = NearbyProviderSerializer(providers[:10], many=True)
-        return Response(serializer.data)
+        result = []
+        for item in nearby:
+            profile = item['driver']
+            provider_data = {
+                'provider_id': profile.user.id,
+                'provider_name': profile.user.real_name or profile.user.username,
+                'avatar': profile.user.avatar.url if profile.user.avatar else None,
+                'service_types': [],
+                'distance': round(item['distance'], 2),
+                'estimated_arrival': item['estimated_arrival'],
+                'average_rating': 4.5,
+                'completed_orders': profile.total_trips,
+                'credit_score': profile.user.credit_score,
+                'current_status': profile.current_status
+            }
+            result.append(provider_data)
+        
+        result.sort(key=lambda x: (x['distance'], -x['credit_score']))
+        serializer = NearbyProviderSerializer(result[:10], many=True)
+        return self.success_response(data=serializer.data, message='获取成功')
+
+    @action(detail=False, methods=['post'])
+    def toggle_service(self, request):
+        if request.user.user_type not in ['driver', 'service']:
+            raise PermissionException(
+                ErrorCode.PERMISSION_DENIED,
+                '只有服务提供者可以设置服务状态'
+            )
+        
+        service_type_code = request.data.get('service_type')
+        if not service_type_code:
+            raise ValidationException(message='请提供服务类型')
+        
+        availability = ServiceTypeService.toggle_availability(
+            provider=request.user,
+            service_type_code=service_type_code
+        )
+        
+        return self.success_response(
+            data={'is_available': availability.is_available},
+            message='服务状态更新成功'
+        )
 
     @action(detail=False, methods=['post'])
     def update_status(self, request):
-        user = request.user
+        if request.user.user_type not in ['driver', 'service']:
+            raise PermissionException(
+                ErrorCode.PERMISSION_DENIED,
+                '只有服务提供者可以设置状态'
+            )
         
-        if user.user_type not in ['driver', 'service']:
-            return Response({'error': '只有服务提供者可以设置状态'}, status=status.HTTP_403_FORBIDDEN)
-        
-        try:
-            availability = ProviderAvailability.objects.get(provider=user)
-        except ProviderAvailability.DoesNotExist:
-            availability = ProviderAvailability.objects.create(provider=user)
+        from users.services import UserService
         
         new_status = request.data.get('status')
-        if new_status not in ['available', 'busy', 'offline', 'break']:
-            return Response({'error': '无效的状态'}, status=status.HTTP_400_BAD_REQUEST)
+        if not new_status:
+            raise ValidationException(message='请提供状态')
         
-        availability.current_status = new_status
-        if new_status != 'offline':
-            availability.last_online = timezone.now()
-        availability.save()
+        profile = UserService.update_driver_status(
+            user=request.user,
+            status=new_status
+        )
         
-        return Response({
-            'message': '状态更新成功',
-            'status': new_status,
-            'status_display': availability.get_current_status_display()
-        })
+        return self.success_response(
+            data={'status': new_status},
+            message='状态更新成功'
+        )
 
     @action(detail=False, methods=['post'])
     def update_location(self, request):
-        user = request.user
+        if request.user.user_type not in ['driver', 'service']:
+            raise PermissionException(
+                ErrorCode.PERMISSION_DENIED,
+                '只有服务提供者可以更新位置'
+            )
         
-        if user.user_type not in ['driver', 'service']:
-            return Response({'error': '只有服务提供者可以更新位置'}, status=status.HTTP_403_FORBIDDEN)
-        
-        try:
-            availability = ProviderAvailability.objects.get(provider=user)
-        except ProviderAvailability.DoesNotExist:
-            availability = ProviderAvailability.objects.create(provider=user)
+        from users.services import UserService
         
         latitude = request.data.get('latitude')
         longitude = request.data.get('longitude')
-        address = request.data.get('address', '')
+        address = request.data.get('address')
         
         if latitude is None or longitude is None:
-            return Response({'error': '请提供经纬度'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationException(message='请提供经纬度')
         
-        availability.current_latitude = float(latitude)
-        availability.current_longitude = float(longitude)
-        availability.current_address = address
-        availability.save()
+        try:
+            latitude = float(latitude)
+            longitude = float(longitude)
+        except (TypeError, ValueError):
+            raise ValidationException(message='无效的坐标格式')
         
-        return Response({
-            'message': '位置更新成功',
-            'latitude': latitude,
-            'longitude': longitude
-        })
+        profile = UserService.update_driver_location(
+            user=request.user,
+            latitude=latitude,
+            longitude=longitude,
+            location=address
+        )
+        
+        return self.success_response(
+            data={'latitude': latitude, 'longitude': longitude},
+            message='位置更新成功'
+        )

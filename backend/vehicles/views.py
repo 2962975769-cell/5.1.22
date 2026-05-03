@@ -1,14 +1,20 @@
-from rest_framework import viewsets, permissions, status
+from rest_framework import viewsets, permissions
 from rest_framework.decorators import action
-from rest_framework.response import Response
-from django.shortcuts import get_object_or_404
+from django.db.models import Q
+from django.utils import timezone
+from core.views import BaseViewSet
+from core.errors import ErrorCode, BusinessException
+from core.permissions import DynamicPermissionMixin
 from .models import Vehicle, MaintenanceRecord, VehicleSharing
 from .serializers import (
     VehicleSerializer, MaintenanceRecordSerializer, VehicleSharingSerializer
 )
+from .services import (
+    VehicleSharingService, VehicleMaintenanceService, VehicleStatusService
+)
 
 
-class VehicleViewSet(viewsets.ModelViewSet):
+class VehicleViewSet(BaseViewSet):
     queryset = Vehicle.objects.all()
     serializer_class = VehicleSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -29,30 +35,40 @@ class VehicleViewSet(viewsets.ModelViewSet):
             is_smart_vehicle=True
         ).select_related('owner')
         serializer = self.get_serializer(vehicles, many=True)
-        return Response(serializer.data)
+        return self.success_response(data=serializer.data, message='获取成功')
 
     @action(detail=True, methods=['get'])
     def maintenance_history(self, request, pk=None):
         vehicle = self.get_object()
         records = MaintenanceRecord.objects.filter(vehicle=vehicle).order_by('-service_date')
         serializer = MaintenanceRecordSerializer(records, many=True)
-        return Response(serializer.data)
+        return self.success_response(data=serializer.data, message='获取成功')
 
     @action(detail=True, methods=['post'])
     def update_status(self, request, pk=None):
-        vehicle = self.get_object()
         new_status = request.data.get('status')
-        if new_status in dict(Vehicle.STATUS_CHOICES):
-            vehicle.status = new_status
-            vehicle.save()
-            return Response({
-                'message': '状态更新成功',
-                'status': new_status
-            })
-        return Response({'error': '无效的状态值'}, status=status.HTTP_400_BAD_REQUEST)
+        
+        vehicle = VehicleStatusService.update_status(
+            vehicle_id=pk,
+            user=request.user,
+            status=new_status
+        )
+        
+        return self.success_response(
+            data={'status': new_status},
+            message='状态更新成功'
+        )
+    
+    @action(detail=True, methods=['get'])
+    def sensor_overview(self, request, pk=None):
+        overview = VehicleStatusService.get_sensor_overview(
+            vehicle_id=pk,
+            user=request.user
+        )
+        return self.success_response(data=overview, message='获取成功')
 
 
-class MaintenanceRecordViewSet(viewsets.ModelViewSet):
+class MaintenanceRecordViewSet(BaseViewSet):
     queryset = MaintenanceRecord.objects.all()
     serializer_class = MaintenanceRecordSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -65,16 +81,12 @@ class MaintenanceRecordViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['get'])
     def upcoming_maintenance(self, request):
-        from django.utils import timezone
-        today = timezone.now().date()
-        records = MaintenanceRecord.objects.filter(
-            next_service_date__gte=today
-        ).order_by('next_service_date')
+        records = VehicleMaintenanceService.get_upcoming_maintenance(user=request.user)
         serializer = self.get_serializer(records, many=True)
-        return Response(serializer.data)
+        return self.success_response(data=serializer.data, message='获取成功')
 
 
-class VehicleSharingViewSet(viewsets.ModelViewSet):
+class VehicleSharingViewSet(BaseViewSet):
     queryset = VehicleSharing.objects.all()
     serializer_class = VehicleSharingSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -87,80 +99,108 @@ class VehicleSharingViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['get'])
     def available_rides(self, request):
-        rides = VehicleSharing.objects.filter(
-            status='pending',
-            sharing_type='carpool'
-        ).select_related('vehicle', 'owner')
+        rides = VehicleSharingService.get_available_rides(user=request.user)
         serializer = self.get_serializer(rides, many=True)
-        return Response(serializer.data)
+        return self.success_response(data=serializer.data, message='获取成功')
 
     @action(detail=True, methods=['post'])
     def join_ride(self, request, pk=None):
-        ride = self.get_object()
-        if ride.status != 'pending':
-            return Response({'error': '该行程不可加入'}, status=status.HTTP_400_BAD_REQUEST)
-        if ride.owner == request.user:
-            return Response({'error': '不能加入自己发布的行程'}, status=status.HTTP_400_BAD_REQUEST)
+        sharing = VehicleSharingService.join_ride(
+            sharing_id=pk,
+            user=request.user
+        )
         
-        ride.sharer = request.user
-        ride.status = 'confirmed'
-        ride.save()
-        return Response({
-            'message': '成功加入行程',
-            'ride': VehicleSharingSerializer(ride).data
-        })
+        return self.success_response(
+            data=VehicleSharingSerializer(sharing).data,
+            message='成功加入行程'
+        )
 
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
-        ride = self.get_object()
-        if ride.status not in ['pending', 'confirmed']:
-            return Response({'error': '该行程不可取消'}, status=status.HTTP_400_BAD_REQUEST)
+        VehicleSharingService.cancel_ride(
+            sharing_id=pk,
+            user=request.user
+        )
         
-        ride.status = 'cancelled'
-        ride.save()
-        return Response({'message': '行程已取消'})
+        return self.success_response(message='行程已取消')
 
     @action(detail=True, methods=['post'])
     def complete(self, request, pk=None):
-        ride = self.get_object()
-        if ride.status != 'in_progress':
-            return Response({'error': '该行程不可完成'}, status=status.HTTP_400_BAD_REQUEST)
-        
-        ride.status = 'completed'
-        ride.save()
-        
         rating = request.data.get('rating')
-        feedback = request.data.get('feedback')
-        if rating:
-            ride.rating = rating
-            ride.feedback = feedback
-            ride.save()
-            if ride.owner:
-                ride.owner.update_credit_score(rating)
+        feedback = request.data.get('feedback', '')
         
-        return Response({'message': '行程已完成'})
+        if rating is not None:
+            try:
+                rating = float(rating)
+            except (TypeError, ValueError):
+                from core.errors import ValidationException
+                raise ValidationException(message='评分格式无效')
+        
+        sharing = VehicleSharingService.complete_ride(
+            sharing_id=pk,
+            user=request.user,
+            rating=rating,
+            feedback=feedback
+        )
+        
+        return self.success_response(message='行程已完成')
 
     @action(detail=True, methods=['post'])
     def rate(self, request, pk=None):
-        ride = self.get_object()
-        if ride.status != 'completed':
-            return Response({'error': '只能对已完成的行程进行评价'}, status=status.HTTP_400_BAD_REQUEST)
-        
         rating = request.data.get('rating')
-        feedback = request.data.get('feedback')
+        feedback = request.data.get('feedback', '')
         
-        if not rating or not (0 <= rating <= 5):
-            return Response({'error': '请提供有效的评分(0-5)'}, status=status.HTTP_400_BAD_REQUEST)
+        if rating is None:
+            from core.errors import ValidationException
+            raise ValidationException(message='请提供评分')
         
-        ride.rating = rating
-        ride.feedback = feedback
-        ride.save()
+        try:
+            rating = float(rating)
+        except (TypeError, ValueError):
+            from core.errors import ValidationException
+            raise ValidationException(message='评分格式无效')
         
-        if ride.owner:
-            ride.owner.update_credit_score(rating)
+        sharing = VehicleSharingService.rate_ride(
+            sharing_id=pk,
+            user=request.user,
+            rating=rating,
+            feedback=feedback
+        )
         
-        return Response({
-            'message': '评价成功',
-            'rating': rating,
-            'feedback': feedback
-        })
+        return self.success_response(
+            data={'rating': rating, 'feedback': feedback},
+            message='评价成功'
+        )
+    
+    @action(detail=False, methods=['post'])
+    def create_sharing(self, request):
+        vehicle_id = request.data.get('vehicle_id')
+        if not vehicle_id:
+            from core.errors import ValidationException
+            raise ValidationException(message='请选择车辆')
+        
+        sharing_data = {
+            'sharing_type': request.data.get('sharing_type', 'carpool'),
+            'start_location': request.data.get('start_location'),
+            'end_location': request.data.get('end_location'),
+            'start_latitude': request.data.get('start_latitude'),
+            'start_longitude': request.data.get('start_longitude'),
+            'end_latitude': request.data.get('end_latitude'),
+            'end_longitude': request.data.get('end_longitude'),
+            'start_time': request.data.get('start_time'),
+            'end_time': request.data.get('end_time'),
+            'estimated_distance': request.data.get('estimated_distance'),
+            'estimated_duration': request.data.get('estimated_duration'),
+            'price': request.data.get('price'),
+        }
+        
+        sharing = VehicleSharingService.create_sharing(
+            owner=request.user,
+            vehicle_id=vehicle_id,
+            data=sharing_data
+        )
+        
+        return self.created_response(
+            data=VehicleSharingSerializer(sharing).data,
+            message='创建成功'
+        )
